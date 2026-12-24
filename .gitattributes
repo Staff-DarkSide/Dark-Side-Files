@@ -1,0 +1,2 @@
+patches/*.gz binary
+patches/manifest.txt text eol=lf

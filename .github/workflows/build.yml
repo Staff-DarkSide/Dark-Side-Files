@@ -3,6 +3,7 @@ name: Build DARKSIDE Launcher
 on:
   push:
     tags: ["launcher-v*"]
+    branches: ["launcher-test"]
   workflow_dispatch:
 
 permissions:
@@ -37,7 +38,7 @@ jobs:
               <ImplicitUsings>enable</ImplicitUsings>
               <AssemblyName>DarkSideLauncher</AssemblyName>
               <RootNamespace>DarkSideLauncher</RootNamespace>
-              <Version>1.0.0</Version>
+              <Version>1.0.1</Version>
               <RuntimeIdentifier>win-x64</RuntimeIdentifier>
               <SelfContained>true</SelfContained>
               <PublishSingleFile>true</PublishSingleFile>
@@ -244,6 +245,7 @@ jobs:
               private readonly CancellationTokenSource _cts = new();
               private State _state = State.Checking;
               private List<string> _damaged = new();
+              private PatchSet _patch = new();
 
               public MainWindow()
               {
@@ -260,10 +262,7 @@ jobs:
                   try
                   {
                       var update = await Updater.CheckAsync(_cts.Token);
-                      if (update != null &&
-                          MessageBox.Show(this,
-                              $"A new launcher version ({update.Version}) is available.\nUpdate now?",
-                              "DARKSIDE", MessageBoxButton.YesNo, MessageBoxImage.Information) == MessageBoxResult.Yes)
+                      if (update != null) // new launcher version: installs itself, no questions
                       {
                           SetState(State.Busy, "Downloading launcher update...");
                           await Updater.DownloadAndRunAsync(update, new Progress<InstallProgress>(OnProgress), _cts.Token);
@@ -294,13 +293,18 @@ jobs:
                       var remote = await Installer.GetRemoteFilesAsync(_cts.Token);
                       var outdated = await Installer.FindOutdatedAsync(path, remote, progress, _cts.Token);
 
-                      var skip = new HashSet<string>(remote.Select(r => r.RelativePath), StringComparer.OrdinalIgnoreCase);
+                      _patch = await Patcher.GetAsync(_cts.Token);
+                      var changed = await Task.Run(() => Patcher.FindOutdated(path, _patch, progress, _cts.Token), _cts.Token);
+                      bool orion = await Task.Run(() => OrionNeedsUpdate());
+
+                      var skip = new HashSet<string>(remote.Select(r => r.RelativePath).Concat(_patch.Files.Select(f => f.Path)),
+                                                     StringComparer.OrdinalIgnoreCase);
                       _damaged = await Task.Run(() => Installer.FindDamagedBaseFiles(path, skip), _cts.Token);
 
                       if (_damaged.Count > 0)
                           SetState(State.Repair, $"{_damaged.Count} game files are missing or damaged. Press REPAIR.");
-                      else if (outdated.Count > 0)
-                          SetState(State.UpdateAvailable, $"Update available ({outdated.Count} files).");
+                      else if (outdated.Count + changed.Count > 0 || orion)
+                          SetState(State.UpdateAvailable, "Update available. Close the game and press UPDATE.");
                       else
                           SetState(State.Ready, "Client up to date.");
                   }
@@ -342,7 +346,65 @@ jobs:
                   var outdated = await Installer.FindOutdatedAsync(path, remote, progress, _cts.Token);
                   await Installer.DownloadAsync(path, outdated, progress, _cts.Token);
 
+                  // 3) Changes inside the big files (map, animations...) and Orion lettering
+                  await ApplyPatchesAsync(path, progress);
+
                   SetState(State.Ready, "Installation complete.");
+              }
+
+              private async Task ApplyPatchesAsync(string path, IProgress<InstallProgress> progress)
+              {
+                  _patch = await Patcher.GetAsync(_cts.Token);
+                  var changed = await Task.Run(() => Patcher.FindOutdated(path, _patch, progress, _cts.Token), _cts.Token);
+                  _settings.OrionPath = await Task.Run(() => OrionFonts.Find(_settings.OrionPath, path));
+                  _settings.Save();
+                  bool orion = await Task.Run(() => OrionNeedsUpdate());
+                  if (changed.Count == 0 && !orion) return;
+
+                  if (GameIsRunning())
+                      throw new InvalidOperationException("Close Ultima Online / Orion and press UPDATE again.");
+
+                  var broken = await Patcher.ApplyAsync(path, _patch, changed, progress, _cts.Token);
+                  if (broken.Count > 0)
+                  {
+                      // Missing or different file: get the original one back, then apply the changes again.
+                      SetState(State.Busy, "Repairing game files...");
+                      await Installer.InstallBaseGameAsync(path, progress, _cts.Token,
+                          new HashSet<string>(broken.Select(f => f.Path), StringComparer.OrdinalIgnoreCase));
+                      broken = await Patcher.ApplyAsync(path, _patch, broken, progress, _cts.Token);
+                      if (broken.Count > 0)
+                          throw new InvalidOperationException("Could not update " + string.Join(", ", broken.Select(f => f.Path)) + ".");
+                  }
+
+                  if (orion) await Task.Run(() => OrionFonts.Apply(_settings.OrionPath));
+              }
+
+              private bool OrionNeedsUpdate()
+              {
+                  try
+                  {
+                      return OrionFonts.NeedsUpdate(OrionFonts.Find(_settings.OrionPath, _settings.InstallPath));
+                  }
+                  catch (Exception ex)
+                  {
+                      App.Log(ex);
+                      return false;
+                  }
+              }
+
+              private static bool GameIsRunning()
+              {
+                  bool running = false;
+                  foreach (var p in Process.GetProcesses())
+                  {
+                      var n = p.ProcessName;
+                      if (n.StartsWith("OrionUO", StringComparison.OrdinalIgnoreCase) ||
+                          n.StartsWith("ClassicUO", StringComparison.OrdinalIgnoreCase) ||
+                          n.Equals("client", StringComparison.OrdinalIgnoreCase) ||
+                          n.StartsWith("client_2", StringComparison.OrdinalIgnoreCase)) running = true;
+                      p.Dispose();
+                  }
+                  return running;
               }
 
               private void Play()
@@ -475,6 +537,7 @@ jobs:
               };
 
               public string InstallPath { get; set; } = DefaultInstallPath;
+              public string OrionPath { get; set; } = "";
 
               [JsonIgnore]
               public string? GameExePath
@@ -972,6 +1035,310 @@ jobs:
           }
           '@
 
+          Set-Content -Path _launcher/Patcher.cs -Encoding utf8 -Value @'
+          using System;
+          using System.Collections.Generic;
+          using System.Diagnostics;
+          using System.IO;
+          using System.IO.Compression;
+          using System.Linq;
+          using System.Net;
+          using System.Net.Http;
+          using System.Security.Cryptography;
+          using System.Text;
+          using System.Text.RegularExpressions;
+          using System.Threading;
+          using System.Threading.Tasks;
+
+          namespace DarkSideLauncher
+          {
+              public sealed class PatchBlock { public long Index; public int Length; public long Offset; }
+              public sealed class PatchFile { public string Path = ""; public long Size; public string Sha = ""; public string Payload = ""; public string PayloadSha = ""; public List<PatchBlock> Blocks = new List<PatchBlock>(); }
+              public sealed class PatchSet { public List<PatchFile> Files = new List<PatchFile>(); }
+
+              // Changes inside the big game files: only the 64 KB blocks that changed are downloaded.
+              // Repo folder "patches": manifest.txt + one compressed file per game file with its changed blocks.
+              // New game changes only need a new patches/ folder (tools/make_patch.cjs), not a new launcher.
+              public static class Patcher
+              {
+                  private const int BlockSize = 65536;
+                  private const string CacheName = ".darkside-patches.txt";
+
+                  public static string BaseUrl = "https://raw.githubusercontent.com/" + LauncherSettings.RepoOwner + "/" +
+                                                 LauncherSettings.RepoName + "/" + LauncherSettings.Branch + "/patches/";
+
+                  public static async Task<PatchSet> GetAsync(CancellationToken ct)
+                  {
+                      var set = new PatchSet();
+                      string text;
+                      using (var resp = await Web.Client.GetAsync(BaseUrl + "manifest.txt", ct))
+                      {
+                          if (resp.StatusCode == HttpStatusCode.NotFound) return set;
+                          resp.EnsureSuccessStatusCode();
+                          text = await resp.Content.ReadAsStringAsync();
+                      }
+
+                      PatchFile current = new PatchFile();
+                      foreach (var raw in text.Split('\n'))
+                      {
+                          var p = raw.Trim().Split('|');
+                          if (p[0] == "file")
+                          {
+                              current = new PatchFile { Path = p[1], Size = long.Parse(p[2]), Sha = p[3], Payload = p[4], PayloadSha = p[5] };
+                              if (current.Path.Contains("..") || Path.IsPathRooted(current.Path)) throw new InvalidDataException("Invalid path: " + current.Path);
+                              set.Files.Add(current);
+                          }
+                          else if (p[0] == "b")
+                              current.Blocks.Add(new PatchBlock { Index = long.Parse(p[1]), Length = int.Parse(p[2]), Offset = long.Parse(p[3]) });
+                      }
+                      return set;
+                  }
+
+                  public static List<PatchFile> FindOutdated(string root, PatchSet set, IProgress<InstallProgress> progress, CancellationToken ct)
+                  {
+                      var cache = ReadCache(root);
+                      var result = new List<PatchFile>();
+                      for (int i = 0; i < set.Files.Count; i++)
+                      {
+                          var f = set.Files[i];
+                          if (progress != null) progress.Report(new InstallProgress(i * 100.0 / set.Files.Count, "Checking game files... " + f.Path));
+                          if (!IsCurrent(root, f, cache, ct)) result.Add(f);
+                      }
+                      WriteCache(root, cache);
+                      return result;
+                  }
+
+                  // Returns the files that are still wrong after writing the changes (they need the original file back).
+                  public static async Task<List<PatchFile>> ApplyAsync(string root, PatchSet set, List<PatchFile> files,
+                      IProgress<InstallProgress> progress, CancellationToken ct)
+                  {
+                      var broken = new List<PatchFile>();
+                      if (files.Count == 0) return broken;
+
+                      // Download everything first, so a lost connection never leaves the files half changed.
+                      var data = new List<byte[]>();
+                      for (int i = 0; i < files.Count; i++)
+                          data.Add(await DownloadAsync(files[i], "Downloading changes " + (i + 1) + "/" + files.Count, progress, ct));
+
+                      var cache = ReadCache(root);
+                      await Task.Run(() =>
+                      {
+                          for (int i = 0; i < files.Count; i++)
+                          {
+                              ct.ThrowIfCancellationRequested();
+                              var f = files[i];
+                              var blocks = data[i];
+                              var local = Path.Combine(root, f.Path);
+                              if (progress != null) progress.Report(new InstallProgress(i * 100.0 / files.Count, "Updating " + f.Path + "..."));
+                              if (!File.Exists(local))
+                              {
+                                  // A completely new file can be created; the others need the original one.
+                                  if (blocks.Length != f.Size) { broken.Add(f); continue; }
+                                  File.WriteAllBytes(local, new byte[0]);
+                              }
+
+                              cache.Remove(f.Path);
+                              var attr = File.GetAttributes(local);
+                              if ((attr & FileAttributes.ReadOnly) != 0) File.SetAttributes(local, attr & ~FileAttributes.ReadOnly);
+                              using (var fs = new FileStream(local, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                              {
+                                  foreach (var b in f.Blocks)
+                                  {
+                                      fs.Position = b.Index * BlockSize;
+                                      fs.Write(blocks, (int)b.Offset, b.Length);
+                                  }
+                                  fs.SetLength(f.Size);
+                              }
+                              if (!IsCurrent(root, f, cache, ct)) broken.Add(f);
+                          }
+                      }, ct);
+                      WriteCache(root, cache);
+                      return broken;
+                  }
+
+                  private static async Task<byte[]> DownloadAsync(PatchFile set, string label, IProgress<InstallProgress> progress, CancellationToken ct)
+                  {
+                      var data = new MemoryStream();
+                      using (var resp = await Web.Client.GetAsync(BaseUrl + set.Payload, HttpCompletionOption.ResponseHeadersRead, ct))
+                      {
+                          resp.EnsureSuccessStatusCode();
+                          long total = resp.Content.Headers.ContentLength ?? 0;
+                          using (var src = await resp.Content.ReadAsStreamAsync())
+                          {
+                              var buf = new byte[81920];
+                              int n;
+                              while ((n = await src.ReadAsync(buf, 0, buf.Length, ct)) > 0)
+                              {
+                                  data.Write(buf, 0, n);
+                                  if (progress != null) progress.Report(new InstallProgress(total > 0 ? data.Length * 100.0 / total : 0,
+                                      label + "... " + (data.Length / 1024) + " / " + (total / 1024) + " KB"));
+                              }
+                          }
+                      }
+
+                      data.Position = 0;
+                      using (var sha = SHA256.Create())
+                          if (Hex(sha.ComputeHash(data)) != set.PayloadSha) throw new InvalidDataException("Corrupted download. Press UPDATE again.");
+                      data.Position = 0;
+                      using (var gz = new GZipStream(data, CompressionMode.Decompress))
+                      using (var plain = new MemoryStream())
+                      {
+                          gz.CopyTo(plain);
+                          return plain.ToArray();
+                      }
+                  }
+
+                  private static bool IsCurrent(string root, PatchFile f, Dictionary<string, string> cache, CancellationToken ct)
+                  {
+                      var info = new FileInfo(Path.Combine(root, f.Path));
+                      if (!info.Exists || info.Length != f.Size) return false;
+
+                      // Hashing 1 GB on every start is slow: remember files already verified until they change.
+                      var stamp = info.Length + "|" + info.LastWriteTimeUtc.Ticks + "|" + f.Sha;
+                      string known;
+                      if (cache.TryGetValue(f.Path, out known) && known == stamp) return true;
+
+                      using (var fs = new FileStream(info.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 20))
+                      using (var sha = SHA256.Create())
+                      {
+                          var buf = new byte[1 << 20];
+                          int n;
+                          while ((n = fs.Read(buf, 0, buf.Length)) > 0)
+                          {
+                              ct.ThrowIfCancellationRequested();
+                              sha.TransformBlock(buf, 0, n, null, 0);
+                          }
+                          sha.TransformFinalBlock(buf, 0, 0);
+                          if (Hex(sha.Hash ?? new byte[0]) != f.Sha) return false;
+                      }
+                      cache[f.Path] = stamp;
+                      return true;
+                  }
+
+                  private static string Hex(byte[] b) { return BitConverter.ToString(b).Replace("-", "").ToLowerInvariant(); }
+
+                  private static Dictionary<string, string> ReadCache(string root)
+                  {
+                      var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                      try
+                      {
+                          foreach (var l in File.ReadAllLines(Path.Combine(root, CacheName)))
+                          {
+                              int i = l.IndexOf('|');
+                              if (i > 0) d[l.Substring(0, i)] = l.Substring(i + 1);
+                          }
+                      }
+                      catch { }
+                      return d;
+                  }
+
+                  private static void WriteCache(string root, Dictionary<string, string> d)
+                  {
+                      try { File.WriteAllLines(Path.Combine(root, CacheName), d.Select(x => x.Key + "|" + x.Value).ToArray()); }
+                      catch { }
+                  }
+              }
+
+              // White lettering in Orion: paperdoll title, status numbers and skill group names use the new letters of fonts.mul.
+              public static class OrionFonts
+              {
+                  private const string Letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+                  private const string Suffix = ".before_darkside";
+                  private static readonly Encoding Latin = Encoding.GetEncoding(28591);
+                  private static readonly Encoding Utf8 = new UTF8Encoding(false);
+
+                  public static bool IsOrionFolder(string dir)
+                  {
+                      try { return !string.IsNullOrWhiteSpace(dir) && File.Exists(Path.Combine(dir, "gumps", "Paperdoll.ojs")); }
+                      catch { return false; }
+                  }
+
+                  public static string Find(string saved, string gameFolder)
+                  {
+                      var list = new List<string> { saved ?? "", gameFolder, Path.GetDirectoryName(gameFolder) ?? "" };
+                      foreach (var p in Process.GetProcesses())
+                      {
+                          try
+                          {
+                              if (p.ProcessName.StartsWith("Orion", StringComparison.OrdinalIgnoreCase) && p.MainModule != null)
+                                  list.Add(Path.GetDirectoryName(p.MainModule.FileName) ?? "");
+                          }
+                          catch { }
+                          finally { p.Dispose(); }
+                      }
+                      foreach (var d in DriveInfo.GetDrives())
+                          if (d.DriveType == DriveType.Fixed)
+                              foreach (var s in new[] { "Orion Launcher", "OrionLauncher", "Orion", "OrionUO" })
+                              {
+                                  list.Add(Path.Combine(d.Name, s));
+                                  list.Add(Path.Combine(d.Name, "Program Files", s));
+                                  list.Add(Path.Combine(d.Name, "Program Files (x86)", s));
+                                  list.Add(Path.Combine(d.Name, "Games", s));
+                              }
+                      foreach (var f in new[] { Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolder.MyDocuments, Environment.SpecialFolder.UserProfile })
+                          list.Add(Path.Combine(Environment.GetFolderPath(f), "Orion Launcher"));
+                      return list.FirstOrDefault(IsOrionFolder) ?? "";
+                  }
+
+                  public static bool NeedsUpdate(string orion) { return IsOrionFolder(orion) && Changes(orion).Count > 0; }
+
+                  public static void Apply(string orion)
+                  {
+                      foreach (var c in Changes(orion))
+                      {
+                          bool gump = c.Key.EndsWith(".ojs", StringComparison.OrdinalIgnoreCase);
+                          if (gump) File.Copy(c.Key, c.Key + Suffix, true);
+                          File.WriteAllBytes(c.Key, (gump ? Latin : Utf8).GetBytes(c.Value));
+                      }
+                  }
+
+                  // A file that is not the standard Orion one is left as it is.
+                  private static List<KeyValuePair<string, string>> Changes(string orion)
+                  {
+                      var r = new List<KeyValuePair<string, string>>();
+                      var paper = Path.Combine(orion, "gumps", "Paperdoll.ojs");
+                      if (File.Exists(paper))
+                      {
+                          var t = Latin.GetString(File.ReadAllBytes(paper));
+                          var n = t.Replace("Gump.AddText('ID_TITLE', 39, 262, 'title', 0, false, 1, 0x0386, 185);",
+                                            "Gump.AddText('ID_TITLE', 39, 260, 'title', 0, false, 10, 0x0481, 185);");
+                          if (n != t) r.Add(new KeyValuePair<string, string>(paper, n));
+                      }
+
+                      var status = Path.Combine(orion, "gumps", "StatusbarLarge.ojs");
+                      if (File.Exists(status))
+                      {
+                          var t = Latin.GetString(File.ReadAllBytes(status));
+                          if (!t.Contains("function AddStatusText"))
+                          {
+                              var n = Regex.Replace(t, @"Gump\.AddText\(('ID_TEXT_\w+'), (\d+), (\d+), (.*), 0, false, 1, 0x0386\);", "AddStatusText($1, $2, $3, $4);");
+                              if (n != t)
+                                  r.Add(new KeyValuePair<string, string>(status, "function AddStatusText(id, x, y, text)\r\n{\r\n\tGump.AddText(id, x, y - 2, text, 0, false, 10, 0x0481);\r\n}\r\n\r\n" + n));
+                          }
+                      }
+
+                      foreach (var dir in new[] { "OrionGlobalProfiles", "OrionLocalProfiles" })
+                      {
+                          var full = Path.Combine(orion, dir);
+                          if (!Directory.Exists(full)) continue;
+                          foreach (var f in Directory.GetFiles(full, "skills.xml", SearchOption.AllDirectories))
+                          {
+                              var t = Utf8.GetString(File.ReadAllBytes(f));
+                              var n = Regex.Replace(t, "(<group name=\")([^\"]*)\"", m => m.Groups[1].Value + Convert(m.Groups[2].Value) + "\"");
+                              if (n != t) r.Add(new KeyValuePair<string, string>(f, n));
+                          }
+                      }
+                      return r;
+                  }
+
+                  private static string Convert(string s)
+                  {
+                      return Regex.Replace(s, @"&[#\w]+;|[A-Za-z]", m => m.Value.Length > 1 ? m.Value : ((char)(0xC0 + Letters.IndexOf(m.Value, StringComparison.Ordinal))).ToString());
+                  }
+              }
+          }
+          '@
+
           Set-Content -Path _launcher/Updater.cs -Encoding utf8 -Value @'
           using System.Diagnostics;
           using System.IO;
@@ -1094,7 +1461,7 @@ jobs:
         id: ver
         shell: pwsh
         run: |
-          if ("${{ github.ref_type }}" -eq "tag") { $v = "${{ github.ref_name }}" -replace '^launcher-v','' } else { $v = "1.0.0" }
+          if ("${{ github.ref_type }}" -eq "tag") { $v = "${{ github.ref_name }}" -replace '^launcher-v','' } else { $v = "1.0.1" }
           "version=$v" >> $env:GITHUB_OUTPUT
 
       - name: Publish (win-x64, single file)
