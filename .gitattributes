@@ -1,2 +1,3 @@
 patches/*.gz binary
 patches/manifest.txt text eol=lf
+patches/orion.txt text eol=lf

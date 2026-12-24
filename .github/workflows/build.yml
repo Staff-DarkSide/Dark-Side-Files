@@ -376,14 +376,14 @@ jobs:
                           throw new InvalidOperationException("Could not update " + string.Join(", ", broken.Select(f => f.Path)) + ".");
                   }
 
-                  if (orion) await Task.Run(() => OrionFonts.Apply(_settings.OrionPath));
+                  if (orion) await Task.Run(() => OrionFonts.Apply(_settings.OrionPath, _patch));
               }
 
               private bool OrionNeedsUpdate()
               {
                   try
                   {
-                      return OrionFonts.NeedsUpdate(OrionFonts.Find(_settings.OrionPath, _settings.InstallPath));
+                      return OrionFonts.NeedsUpdate(OrionFonts.Find(_settings.OrionPath, _settings.InstallPath), _patch);
                   }
                   catch (Exception ex)
                   {
@@ -1054,7 +1054,7 @@ jobs:
           {
               public sealed class PatchBlock { public long Index; public int Length; public long Offset; }
               public sealed class PatchFile { public string Path = ""; public long Size; public string Sha = ""; public string Payload = ""; public string PayloadSha = ""; public List<PatchBlock> Blocks = new List<PatchBlock>(); }
-              public sealed class PatchSet { public List<PatchFile> Files = new List<PatchFile>(); }
+              public sealed class PatchSet { public List<PatchFile> Files = new List<PatchFile>(); public List<string[]> Orion = new List<string[]>(); }
 
               // Changes inside the big game files: only the 64 KB blocks that changed are downloaded.
               // Repo folder "patches": manifest.txt + one compressed file per game file with its changed blocks.
@@ -1090,6 +1090,20 @@ jobs:
                           }
                           else if (p[0] == "b")
                               current.Blocks.Add(new PatchBlock { Index = long.Parse(p[1]), Length = int.Parse(p[2]), Offset = long.Parse(p[3]) });
+                      }
+
+                      // Orion windows and client changes (optional file)
+                      using (var resp = await Web.Client.GetAsync(BaseUrl + "orion.txt", ct))
+                      {
+                          if (resp.StatusCode == HttpStatusCode.NotFound) return set;
+                          resp.EnsureSuccessStatusCode();
+                          foreach (var raw in (await resp.Content.ReadAsStringAsync()).Split('\n'))
+                          {
+                              var p = raw.Trim().Split('|');
+                              if (p.Length < 3) continue;
+                              if (p[1] != Path.GetFileName(p[1])) throw new InvalidDataException("Invalid path: " + p[1]);
+                              set.Orion.Add(p);
+                          }
                       }
                       return set;
                   }
@@ -1239,12 +1253,12 @@ jobs:
                   }
               }
 
-              // White lettering in Orion: paperdoll title, status numbers and skill group names use the new letters of fonts.mul.
+              // Orion: our windows (paperdoll, status...), four numbers inside OrionUO64.exe and the lettering of the skill groups.
+              // Every file is copied to <name>.before_darkside before it is changed.
               public static class OrionFonts
               {
                   private const string Letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
                   private const string Suffix = ".before_darkside";
-                  private static readonly Encoding Latin = Encoding.GetEncoding(28591);
                   private static readonly Encoding Utf8 = new UTF8Encoding(false);
 
                   public static bool IsOrionFolder(string dir)
@@ -1280,41 +1294,49 @@ jobs:
                       return list.FirstOrDefault(IsOrionFolder) ?? "";
                   }
 
-                  public static bool NeedsUpdate(string orion) { return IsOrionFolder(orion) && Changes(orion).Count > 0; }
+                  public static bool NeedsUpdate(string orion, PatchSet set) { return IsOrionFolder(orion) && Changes(orion, set).Count > 0; }
 
-                  public static void Apply(string orion)
+                  public static void Apply(string orion, PatchSet set)
                   {
-                      foreach (var c in Changes(orion))
+                      foreach (var c in Changes(orion, set))
                       {
-                          bool gump = c.Key.EndsWith(".ojs", StringComparison.OrdinalIgnoreCase);
-                          if (gump) File.Copy(c.Key, c.Key + Suffix, true);
-                          File.WriteAllBytes(c.Key, (gump ? Latin : Utf8).GetBytes(c.Value));
+                          bool profile = c.Key.EndsWith(".xml", StringComparison.OrdinalIgnoreCase);
+                          bool exe = c.Key.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+                          // The first copy of a window is the player's original one; the client copy always matches its version.
+                          if (!profile && File.Exists(c.Key) && (exe || !File.Exists(c.Key + Suffix))) File.Copy(c.Key, c.Key + Suffix, true);
+                          File.WriteAllBytes(c.Key + ".new", c.Value);
+                          if (File.Exists(c.Key)) File.SetAttributes(c.Key, FileAttributes.Normal);
+                          File.Copy(c.Key + ".new", c.Key, true);
+                          File.Delete(c.Key + ".new");
                       }
                   }
 
-                  // A file that is not the standard Orion one is left as it is.
-                  private static List<KeyValuePair<string, string>> Changes(string orion)
+                  private static List<KeyValuePair<string, byte[]>> Changes(string orion, PatchSet set)
                   {
-                      var r = new List<KeyValuePair<string, string>>();
-                      var paper = Path.Combine(orion, "gumps", "Paperdoll.ojs");
-                      if (File.Exists(paper))
+                      var r = new List<KeyValuePair<string, byte[]>>();
+                      foreach (var p in set.Orion.Where(x => x[0] == "ojs"))
                       {
-                          var t = Latin.GetString(File.ReadAllBytes(paper));
-                          var n = t.Replace("Gump.AddText('ID_TITLE', 39, 262, 'title', 0, false, 1, 0x0386, 185);",
-                                            "Gump.AddText('ID_TITLE', 39, 260, 'title', 0, false, 10, 0x0481, 185);");
-                          if (n != t) r.Add(new KeyValuePair<string, string>(paper, n));
+                          var file = Path.Combine(orion, "gumps", p[1]);
+                          var data = System.Convert.FromBase64String(p[2]);
+                          if (!File.Exists(file) || !File.ReadAllBytes(file).SequenceEqual(data)) r.Add(new KeyValuePair<string, byte[]>(file, data));
                       }
 
-                      var status = Path.Combine(orion, "gumps", "StatusbarLarge.ojs");
-                      if (File.Exists(status))
+                      foreach (var g in set.Orion.Where(x => x[0] == "exe" && x.Length >= 6).GroupBy(x => x[1]))
                       {
-                          var t = Latin.GetString(File.ReadAllBytes(status));
-                          if (!t.Contains("function AddStatusText"))
+                          var file = Path.Combine(orion, g.Key);
+                          if (!File.Exists(file)) continue;
+                          var data = File.ReadAllBytes(file);
+                          bool known = true, changed = false;
+                          foreach (var p in g)
                           {
-                              var n = Regex.Replace(t, @"Gump\.AddText\(('ID_TEXT_\w+'), (\d+), (\d+), (.*), 0, false, 1, 0x0386\);", "AddStatusText($1, $2, $3, $4);");
-                              if (n != t)
-                                  r.Add(new KeyValuePair<string, string>(status, "function AddStatusText(id, x, y, text)\r\n{\r\n\tGump.AddText(id, x, y - 2, text, 0, false, 10, 0x0481);\r\n}\r\n\r\n" + n));
+                              int at = FindOnce(data, p[3]);
+                              if (at < 0) { known = false; break; }
+                              at += int.Parse(p[4]);
+                              byte to = byte.Parse(p[5]);
+                              if (data[at] != to) { data[at] = to; changed = true; }
                           }
+                          // Another Orion version where a place is missing: the client is left as it is.
+                          if (known && changed) r.Add(new KeyValuePair<string, byte[]>(file, data));
                       }
 
                       foreach (var dir in new[] { "OrionGlobalProfiles", "OrionLocalProfiles" })
@@ -1325,10 +1347,32 @@ jobs:
                           {
                               var t = Utf8.GetString(File.ReadAllBytes(f));
                               var n = Regex.Replace(t, "(<group name=\")([^\"]*)\"", m => m.Groups[1].Value + Convert(m.Groups[2].Value) + "\"");
-                              if (n != t) r.Add(new KeyValuePair<string, string>(f, n));
+                              if (n != t) r.Add(new KeyValuePair<string, byte[]>(f, Utf8.GetBytes(n)));
                           }
                       }
                       return r;
+                  }
+
+                  // Position of the only place that matches (?? = any byte), -1 if there is none or more than one.
+                  private static int FindOnce(byte[] data, string hex)
+                  {
+                      var pat = new int[hex.Length / 2];
+                      for (int i = 0; i < pat.Length; i++)
+                      {
+                          var h = hex.Substring(i * 2, 2);
+                          pat[i] = h == "??" ? -1 : System.Convert.ToInt32(h, 16);
+                      }
+                      int found = -1;
+                      for (int i = 0; i <= data.Length - pat.Length; i++)
+                      {
+                          if (data[i] != pat[0]) continue;
+                          int k = 1;
+                          while (k < pat.Length && (pat[k] < 0 || data[i + k] == pat[k])) k++;
+                          if (k < pat.Length) continue;
+                          if (found >= 0) return -1;
+                          found = i;
+                      }
+                      return found;
                   }
 
                   private static string Convert(string s)
