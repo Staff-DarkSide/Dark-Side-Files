@@ -198,7 +198,7 @@ jobs:
 
                   <StackPanel VerticalAlignment="Bottom" HorizontalAlignment="Center"
                               Width="420" Margin="0,0,0,22">
-                      <TextBlock x:Name="StatusText" Text="Starting..." Foreground="#E8E0E0"
+                      <TextBlock x:Name="StatusText" TextWrapping="Wrap" TextAlignment="Center" Text="Starting..." Foreground="#E8E0E0"
                                  FontFamily="Georgia" FontSize="13" HorizontalAlignment="Center"
                                  TextTrimming="CharacterEllipsis" Margin="0,0,0,8"/>
 
@@ -211,17 +211,28 @@ jobs:
 
                       <Grid Margin="0,8,0,0">
                           <Grid.ColumnDefinitions>
+                              <ColumnDefinition Width="Auto"/>
                               <ColumnDefinition Width="*"/>
                               <ColumnDefinition Width="Auto"/>
-                              <ColumnDefinition Width="Auto"/>
                           </Grid.ColumnDefinitions>
-                          <TextBox x:Name="PathBox" IsReadOnly="True" Background="#CC0A0A12"
-                                   Foreground="#DDDDDD" BorderBrush="#66FFFFFF" Padding="6,4"
+                          <Grid.RowDefinitions>
+                              <RowDefinition Height="Auto"/>
+                              <RowDefinition Height="Auto"/>
+                          </Grid.RowDefinitions>
+                          <TextBlock Grid.Row="0" Text="UO folder:" Foreground="#DDDDDD" FontSize="12"
+                                     VerticalAlignment="Center" Margin="0,0,8,0"/>
+                          <TextBox x:Name="PathBox" Grid.Row="0" Grid.Column="1" IsReadOnly="True" Background="#CC0A0A12"
+                                   Foreground="#DDDDDD" BorderBrush="#66FFFFFF" Padding="6,4" Margin="0,0,0,0"
                                    VerticalContentAlignment="Center" FontSize="12"/>
-                          <Button x:Name="BrowseButton" Grid.Column="1" Style="{StaticResource GhostButton}"
+                          <Button x:Name="BrowseButton" Grid.Row="0" Grid.Column="2" Style="{StaticResource GhostButton}"
                                   Content="Browse..." Margin="6,0,0,0" Click="Browse_Click"/>
-                          <Button x:Name="OrionButton" Grid.Column="2" Style="{StaticResource GhostButton}"
-                                  Content="Orion folder..." Margin="6,0,0,0" Click="Orion_Click"/>
+                          <TextBlock Grid.Row="1" Text="Orion folder:" Foreground="#DDDDDD" FontSize="12"
+                                     VerticalAlignment="Center" Margin="0,6,8,0"/>
+                          <TextBox x:Name="OrionBox" Grid.Row="1" Grid.Column="1" IsReadOnly="True" Background="#CC0A0A12"
+                                   Foreground="#DDDDDD" BorderBrush="#66FFFFFF" Padding="6,4" Margin="0,6,0,0"
+                                   VerticalContentAlignment="Center" FontSize="12"/>
+                          <Button x:Name="OrionButton" Grid.Row="1" Grid.Column="2" Style="{StaticResource GhostButton}"
+                                  Content="Browse..." Margin="6,6,0,0" Click="Orion_Click"/>
                       </Grid>
 
                       <TextBlock x:Name="FooterText" Foreground="#99FFFFFF" FontSize="10"
@@ -254,6 +265,7 @@ jobs:
               {
                   InitializeComponent();
                   PathBox.Text = _settings.InstallPath;
+                  ShowOrion();
                   FooterText.Text = $"DARKSIDE · ULTIMA ONLINE · v{Updater.CurrentVersion}";
                   Loaded += async (_, _) => await StartupAsync();
                   Closing += (_, _) => _cts.Cancel();
@@ -281,6 +293,10 @@ jobs:
 
               private async Task RefreshClientStateAsync()
               {
+                  SetState(State.Checking, "Verifying game files...");
+                  var orionFound = await Task.Run(() => OrionFonts.FindQuick(_settings.OrionPath, _settings.InstallPath));
+                  if (orionFound.Count > 0) SaveOrion(orionFound); else ShowOrion();
+
                   if (!_settings.IsClientInstalled)
                   {
                       SetState(State.NotInstalled, "Client not installed. Press INSTALL.");
@@ -420,6 +436,13 @@ jobs:
                   _settings.OrionPath = string.Join("|", folders);
                   _settings.OrionSkipped = folders.Count == 0;
                   _settings.Save();
+                  ShowOrion();
+              }
+
+              private void ShowOrion()
+              {
+                  var folders = OrionFonts.Split(_settings.OrionPath);
+                  OrionBox.Text = folders.Count > 0 ? string.Join("; ", folders) : "Not selected (press Browse...)";
               }
 
               private List<string> AskOrion(string message, string start)
@@ -434,14 +457,25 @@ jobs:
                   return new List<string>();
               }
 
-              private string OrionNote() =>
-                  _patch.Orion.Count > 0 && _settings.OrionSkipped ? " Orion was not updated: press \"Orion folder...\"." : "";
+              private string OrionNote()
+              {
+                  if (_patch.Orion.Count == 0) return "";
+                  var folders = OrionFonts.Split(_settings.OrionPath);
+                  if (folders.Count == 0) return " Orion was not updated: select the Orion folder.";
+                  // The new pictures are in the UO folder, so Orion has to open that same one.
+                  return folders.Any(f => OrionFonts.Opens(f, _settings.InstallPath)) ? "" : " Check that Orion opens the game from this UO folder.";
+              }
 
               private async void Orion_Click(object sender, RoutedEventArgs e)
               {
                   try
                   {
-                      var found = AskOrion("Press OK and select the folder of the Orion you use for DARKSIDE.", OrionFonts.Split(_settings.OrionPath).FirstOrDefault() ?? "");
+                      var start = OrionFonts.Split(_settings.OrionPath).FirstOrDefault() ?? "";
+                      var dlg = new OpenFolderDialog { Title = "Select the Orion folder", InitialDirectory = start };
+                      if (dlg.ShowDialog(this) != true) return;
+                      var found = OrionFonts.IsOrionFolder(dlg.FolderName)
+                          ? new List<string> { dlg.FolderName }
+                          : AskOrion("That is not an Orion folder. Select the one that contains OrionUO64.exe and the \"gumps\" folder.", start);
                       if (found.Count == 0) return;
                       SaveOrion(found);
                       await RefreshClientStateAsync();
@@ -554,7 +588,7 @@ jobs:
               {
                   var dlg = new OpenFolderDialog
                   {
-                      Title = "Select the DARKSIDE client folder",
+                      Title = "Select the UO folder",
                       InitialDirectory = Directory.Exists(PathBox.Text) ? PathBox.Text : string.Empty
                   };
                   if (dlg.ShowDialog(this) != true) return;
