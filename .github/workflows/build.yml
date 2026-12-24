@@ -213,12 +213,15 @@ jobs:
                           <Grid.ColumnDefinitions>
                               <ColumnDefinition Width="*"/>
                               <ColumnDefinition Width="Auto"/>
+                              <ColumnDefinition Width="Auto"/>
                           </Grid.ColumnDefinitions>
                           <TextBox x:Name="PathBox" IsReadOnly="True" Background="#CC0A0A12"
                                    Foreground="#DDDDDD" BorderBrush="#66FFFFFF" Padding="6,4"
                                    VerticalContentAlignment="Center" FontSize="12"/>
                           <Button x:Name="BrowseButton" Grid.Column="1" Style="{StaticResource GhostButton}"
                                   Content="Browse..." Margin="6,0,0,0" Click="Browse_Click"/>
+                          <Button x:Name="OrionButton" Grid.Column="2" Style="{StaticResource GhostButton}"
+                                  Content="Orion folder..." Margin="6,0,0,0" Click="Orion_Click"/>
                       </Grid>
 
                       <TextBlock x:Name="FooterText" Foreground="#99FFFFFF" FontSize="10"
@@ -306,7 +309,7 @@ jobs:
                       else if (outdated.Count + changed.Count > 0 || orion)
                           SetState(State.UpdateAvailable, "Update available. Close the game and press UPDATE.");
                       else
-                          SetState(State.Ready, "Client up to date.");
+                          SetState(State.Ready, "Client up to date." + OrionNote());
                   }
                   catch (OperationCanceledException) { }
                   catch (Exception ex)
@@ -349,17 +352,16 @@ jobs:
                   // 3) Changes inside the big files (map, animations...) and Orion lettering
                   await ApplyPatchesAsync(path, progress);
 
-                  SetState(State.Ready, "Installation complete.");
+                  SetState(State.Ready, "Installation complete." + OrionNote());
               }
 
               private async Task ApplyPatchesAsync(string path, IProgress<InstallProgress> progress)
               {
                   _patch = await Patcher.GetAsync(_cts.Token);
                   var changed = await Task.Run(() => Patcher.FindOutdated(path, _patch, progress, _cts.Token), _cts.Token);
-                  _settings.OrionPath = await Task.Run(() => OrionFonts.Find(_settings.OrionPath, path));
-                  _settings.Save();
-                  bool orion = await Task.Run(() => OrionNeedsUpdate());
-                  if (changed.Count == 0 && !orion) return;
+                  await LocateOrionAsync(path, progress);
+                  var orion = await Task.Run(() => OrionFonts.Split(_settings.OrionPath).Where(o => OrionFonts.NeedsUpdate(o, _patch)).ToList());
+                  if (changed.Count == 0 && orion.Count == 0) return;
 
                   if (GameIsRunning())
                       throw new InvalidOperationException("Close Ultima Online / Orion and press UPDATE again.");
@@ -376,14 +378,85 @@ jobs:
                           throw new InvalidOperationException("Could not update " + string.Join(", ", broken.Select(f => f.Path)) + ".");
                   }
 
-                  if (orion) await Task.Run(() => OrionFonts.Apply(_settings.OrionPath, _patch));
+                  foreach (var folder in orion)
+                  {
+                      SetState(State.Busy, "Updating Orion... " + folder);
+                      try
+                      {
+                          await Task.Run(() => OrionFonts.Apply(folder, _patch));
+                      }
+                      catch (UnauthorizedAccessException)
+                      {
+                          throw new InvalidOperationException("Windows does not allow changes in " + folder + ". Run the launcher as administrator.");
+                      }
+                  }
+              }
+
+              // Saved folder, usual places, every disk; if there is still no answer the player chooses the folder.
+              private async Task LocateOrionAsync(string path, IProgress<InstallProgress> progress)
+              {
+                  if (_patch.Orion.Count == 0) return;
+                  var found = await Task.Run(() => OrionFonts.FindQuick(_settings.OrionPath, path));
+                  if (found.Count == 0)
+                  {
+                      if (_settings.OrionSkipped) return;
+                      SetState(State.Busy, "Searching for Orion on this computer...");
+                      DownloadBar.IsIndeterminate = true;
+                      found = await Task.Run(() => OrionFonts.FindEverywhere(path, progress, _cts.Token), _cts.Token);
+                      DownloadBar.IsIndeterminate = false;
+
+                      // Several Orion folders and none of them opens this game folder: do not guess.
+                      if (found.Count > 1 && !OrionFonts.Opens(found[0], path))
+                          found = AskOrion("There are several Orion folders on this computer:\n\n" + string.Join("\n", found.Take(10)) +
+                                           "\n\nPress OK and select the one you use for DARKSIDE.", found[0]);
+                      else if (found.Count == 0)
+                          found = AskOrion("Orion was not found on this computer.\n\nIf you use Orion, press OK and select its folder (the one with OrionUO64.exe).", "");
+                  }
+                  SaveOrion(found);
+              }
+
+              private void SaveOrion(List<string> folders)
+              {
+                  _settings.OrionPath = string.Join("|", folders);
+                  _settings.OrionSkipped = folders.Count == 0;
+                  _settings.Save();
+              }
+
+              private List<string> AskOrion(string message, string start)
+              {
+                  while (MessageBox.Show(this, message, "DARKSIDE", MessageBoxButton.OKCancel, MessageBoxImage.Information) == MessageBoxResult.OK)
+                  {
+                      var dlg = new OpenFolderDialog { Title = "Select the Orion folder", InitialDirectory = start };
+                      if (dlg.ShowDialog(this) != true) break;
+                      if (OrionFonts.IsOrionFolder(dlg.FolderName)) return new List<string> { dlg.FolderName };
+                      message = "That is not an Orion folder. Select the one that contains OrionUO64.exe and the \"gumps\" folder.";
+                  }
+                  return new List<string>();
+              }
+
+              private string OrionNote() =>
+                  _patch.Orion.Count > 0 && _settings.OrionSkipped ? " Orion was not updated: press \"Orion folder...\"." : "";
+
+              private async void Orion_Click(object sender, RoutedEventArgs e)
+              {
+                  try
+                  {
+                      var found = AskOrion("Press OK and select the folder of the Orion you use for DARKSIDE.", OrionFonts.Split(_settings.OrionPath).FirstOrDefault() ?? "");
+                      if (found.Count == 0) return;
+                      SaveOrion(found);
+                      await RefreshClientStateAsync();
+                  }
+                  catch (Exception ex) { App.Log(ex); }
               }
 
               private bool OrionNeedsUpdate()
               {
                   try
                   {
-                      return OrionFonts.NeedsUpdate(OrionFonts.Find(_settings.OrionPath, _settings.InstallPath), _patch);
+                      if (_patch.Orion.Count == 0) return false;
+                      var found = OrionFonts.FindQuick(_settings.OrionPath, _settings.InstallPath);
+                      // Not located yet: pressing UPDATE searches the whole computer.
+                      return found.Count == 0 ? !_settings.OrionSkipped : found.Any(o => OrionFonts.NeedsUpdate(o, _patch));
                   }
                   catch (Exception ex)
                   {
@@ -435,6 +508,7 @@ jobs:
                   DownloadBar.Value = 0;
                   MainButton.IsEnabled = !busy && s != State.Ready;
                   BrowseButton.IsEnabled = !busy;
+                  OrionButton.IsEnabled = !busy;
                   MainButton.Content = s switch
                   {
                       State.NotInstalled => "INSTALL",
@@ -537,7 +611,8 @@ jobs:
               };
 
               public string InstallPath { get; set; } = DefaultInstallPath;
-              public string OrionPath { get; set; } = "";
+              public string OrionPath { get; set; } = "";       // "folder|folder"
+              public bool OrionSkipped { get; set; }           // the player has no Orion or did not choose it
 
               [JsonIgnore]
               public string? GameExePath
@@ -1267,9 +1342,19 @@ jobs:
                       catch { return false; }
                   }
 
-                  public static string Find(string saved, string gameFolder)
+                  // Saved folders are kept as "folder|folder".
+                  public static List<string> Split(string saved)
                   {
-                      var list = new List<string> { saved ?? "", gameFolder, Path.GetDirectoryName(gameFolder) ?? "" };
+                      return (saved ?? "").Split('|').Where(IsOrionFolder).ToList();
+                  }
+
+                  // Usual places only (instant). Orion counts as ours when it was chosen before or when it opens this game folder.
+                  public static List<string> FindQuick(string saved, string gameFolder)
+                  {
+                      var known = Split(saved);
+                      if (known.Count > 0) return known;
+
+                      var list = new List<string> { gameFolder, Path.GetDirectoryName(gameFolder) ?? "" };
                       foreach (var p in Process.GetProcesses())
                       {
                           try
@@ -1280,18 +1365,92 @@ jobs:
                           catch { }
                           finally { p.Dispose(); }
                       }
+                      foreach (var root in Drives())
+                          foreach (var s in new[] { "Orion Launcher", "OrionLauncher", "Orion", "OrionUO" })
+                              foreach (var parent in new[] { "", "Program Files", "Program Files (x86)", "Games" })
+                                  list.Add(Path.Combine(root, parent, s));
+                      return Unique(list.Where(IsOrionFolder)).Where(o => Opens(o, gameFolder)).ToList();
+                  }
+
+                  // Looks in every folder of every disk of the computer.
+                  public static List<string> FindEverywhere(string gameFolder, IProgress<InstallProgress> progress, CancellationToken ct)
+                  {
+                      var found = new List<string>();
+                      var tasks = Drives().Select(root => Task.Run(() => Walk(root, found, progress, ct), ct)).ToArray();
+                      try { Task.WaitAll(tasks); }
+                      catch (AggregateException) { ct.ThrowIfCancellationRequested(); throw; }
+
+                      var all = Unique(found);
+                      var ours = all.Where(o => Opens(o, gameFolder)).ToList();
+                      return ours.Count > 0 ? ours : all;
+                  }
+
+                  // True if this Orion has the game folder in its server list.
+                  public static bool Opens(string orion, string gameFolder)
+                  {
+                      try
+                      {
+                          var file = Path.Combine(orion, "Config", "Config.xml");
+                          if (!File.Exists(file)) return false;
+                          var game = Normal(gameFolder);
+                          foreach (Match m in Regex.Matches(File.ReadAllText(file), "\\bpath=\"([^\"]*)\"", RegexOptions.IgnoreCase))
+                              if (Normal(WebUtility.HtmlDecode(m.Groups[1].Value) ?? "") == game) return true;
+                      }
+                      catch { }
+                      return false;
+                  }
+
+                  private static string Normal(string path) { return path.Trim().Replace('/', '\\').TrimEnd('\\').ToLowerInvariant(); }
+
+                  private static List<string> Unique(IEnumerable<string> list)
+                  {
+                      return list.GroupBy(Normal).Select(g => g.First()).ToList();
+                  }
+
+                  private static List<string> Drives()
+                  {
+                      var r = new List<string>();
                       foreach (var d in DriveInfo.GetDrives())
-                          if (d.DriveType == DriveType.Fixed)
-                              foreach (var s in new[] { "Orion Launcher", "OrionLauncher", "Orion", "OrionUO" })
+                      {
+                          try { if ((d.DriveType == DriveType.Fixed || d.DriveType == DriveType.Removable) && d.IsReady) r.Add(d.Name); }
+                          catch { }
+                      }
+                      return r;
+                  }
+
+                  private static void Walk(string root, List<string> found, IProgress<InstallProgress> progress, CancellationToken ct)
+                  {
+                      var todo = new Stack<string>();
+                      todo.Push(root);
+                      var clock = Stopwatch.StartNew();
+                      while (todo.Count > 0)
+                      {
+                          ct.ThrowIfCancellationRequested();
+                          var dir = todo.Pop();
+                          if (progress != null && clock.ElapsedMilliseconds > 150)
+                          {
+                              clock.Restart();
+                              progress.Report(new InstallProgress(0, "Searching for Orion... " + (dir.Length > 60 ? dir.Substring(0, 60) + "..." : dir)));
+                          }
+                          try
+                          {
+                              foreach (var sub in new DirectoryInfo(dir).GetDirectories())
                               {
-                                  list.Add(Path.Combine(d.Name, s));
-                                  list.Add(Path.Combine(d.Name, "Program Files", s));
-                                  list.Add(Path.Combine(d.Name, "Program Files (x86)", s));
-                                  list.Add(Path.Combine(d.Name, "Games", s));
+                                  // Links to other folders are skipped, or the search could go round in circles.
+                                  if ((sub.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                                  if (sub.Name.StartsWith("$") || sub.Name.Equals("System Volume Information", StringComparison.OrdinalIgnoreCase)) continue;
+                                  if (dir == root && sub.Name.Equals("Windows", StringComparison.OrdinalIgnoreCase)) continue;
+                                  if (sub.Name.Equals("gumps", StringComparison.OrdinalIgnoreCase) && IsOrionFolder(dir))
+                                      lock (found) found.Add(dir);
+                                  else
+                                      todo.Push(sub.FullName);
                               }
-                      foreach (var f in new[] { Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolder.MyDocuments, Environment.SpecialFolder.UserProfile })
-                          list.Add(Path.Combine(Environment.GetFolderPath(f), "Orion Launcher"));
-                      return list.FirstOrDefault(IsOrionFolder) ?? "";
+                          }
+                          catch (Exception e)
+                          {
+                              if (!(e is UnauthorizedAccessException || e is IOException || e is System.Security.SecurityException)) throw;
+                          }
+                      }
                   }
 
                   public static bool NeedsUpdate(string orion, PatchSet set) { return IsOrionFolder(orion) && Changes(orion, set).Count > 0; }
