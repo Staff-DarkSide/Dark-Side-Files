@@ -1667,6 +1667,17 @@ jobs:
           if ("${{ github.ref_type }}" -eq "tag") { $v = "${{ github.ref_name }}" -replace '^launcher-v','' } else { $v = "1.0.1" }
           "version=$v" >> $env:GITHUB_OUTPUT
 
+      # The test build reads its updates from the test branch; the published one always from main.
+      - name: Use the test branch
+        if: github.ref == 'refs/heads/launcher-test'
+        shell: pwsh
+        run: |
+          $f = '_launcher/LauncherSettings.cs'
+          $t = Get-Content $f -Raw
+          $r = $t.Replace('Branch = "main"', 'Branch = "launcher-test"')
+          if ($r -ceq $t) { throw "Branch setting not found" }
+          Set-Content -Path $f -Encoding utf8 -Value $r
+
       - name: Publish (win-x64, single file)
         shell: pwsh
         run: dotnet publish _launcher/DarkSideLauncher.csproj -c Release -r win-x64 --self-contained true -p:Version=${{ steps.ver.outputs.version }} -o publish
